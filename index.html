@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Olowo — Connect Your Bank</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- Plaid Link SDK -->
+  <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+</head>
+<body>
+  <div class="container">
+    <!-- Loading State -->
+    <div id="loading-state" class="state active">
+      <div class="spinner"></div>
+      <h2>Preparing Secure Connection...</h2>
+      <p>Please wait while we set up your bank connection.</p>
+    </div>
+
+    <!-- Error State -->
+    <div id="error-state" class="state">
+      <div class="icon error-icon">✕</div>
+      <h2>Connection Failed</h2>
+      <p id="error-message">Something went wrong. Please close this page and try again.</p>
+      <button id="retry-btn" class="btn" onclick="window.location.reload()">Try Again</button>
+    </div>
+
+    <!-- Success State -->
+    <div id="success-state" class="state">
+      <div class="icon success-icon">✓</div>
+      <h2>Bank Connected Successfully!</h2>
+      <p>Your accounts and transactions are being synced. You can close this page and return to the app.</p>
+      <p class="sync-details" id="sync-details"></p>
+      <button class="btn" onclick="closeWindow()">Return to App</button>
+    </div>
+
+    <!-- Processing State -->
+    <div id="processing-state" class="state">
+      <div class="spinner"></div>
+      <h2>Connecting Your Bank...</h2>
+      <p>Exchanging credentials and syncing your account data. This may take a moment.</p>
+    </div>
+  </div>
+
+  <script>
+    // ── Configuration ──
+    const urlParams = new URLSearchParams(window.location.search);
+    const sessionId = urlParams.get('session_id');
+    const supabaseUrl = urlParams.get('supabase_url');
+    const supabaseAnonKey = urlParams.get('anon_key');
+
+    // ── State Management ──
+    function showState(stateId) {
+      document.querySelectorAll('.state').forEach(el => el.classList.remove('active'));
+      document.getElementById(stateId).classList.add('active');
+    }
+
+    function showError(message) {
+      document.getElementById('error-message').textContent = message;
+      showState('error-state');
+    }
+
+    function closeWindow() {
+      window.close();
+      setTimeout(() => {
+        document.getElementById('success-state').querySelector('p').textContent =
+          'Please close this tab and return to the Olowo app.';
+      }, 500);
+    }
+
+    // ── Main Flow ──
+    async function initPlaidLink() {
+      if (!sessionId || !supabaseUrl) {
+        showError('Missing session information. Please go back to the app and try again.');
+        return;
+      }
+
+      try {
+        // Step 1: Fetch the link_token from the session
+        const tokenResponse = await fetch(
+          `${supabaseUrl}/functions/v1/getLinkSession`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${supabaseAnonKey}`,
+            },
+            body: JSON.stringify({ sessionId: sessionId }),
+          }
+        );
+
+        if (!tokenResponse.ok) {
+          const err = await tokenResponse.json();
+          showError(err.error || 'Failed to fetch link token. Session may have expired.');
+          return;
+        }
+
+        const tokenData = await tokenResponse.json();
+        const linkToken = tokenData.link_token;
+
+        if (!linkToken) {
+          showError('No link token received. Please try again.');
+          return;
+        }
+
+        // Step 2: Initialize Plaid Link
+        const handler = Plaid.create({
+          token: linkToken,
+
+          onSuccess: async (publicToken, metadata) => {
+            showState('processing-state');
+
+            try {
+              // Step 3: Send public_token to callback Edge Function
+              const callbackResponse = await fetch(
+                `${supabaseUrl}/functions/v1/plaidLinkCallback`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    sessionId: sessionId,
+                    publicToken: publicToken,
+                  }),
+                }
+              );
+
+              const callbackData = await callbackResponse.json();
+
+              if (callbackResponse.ok && callbackData.success) {
+                const details = `${callbackData.accountsImported} accounts and ${callbackData.transactionsImported} transactions synced.`;
+                document.getElementById('sync-details').textContent = details;
+                showState('success-state');
+              } else {
+                showError(callbackData.error || 'Failed to process bank connection.');
+              }
+            } catch (err) {
+              showError('Network error during processing. Your bank may still be connected — please check the app.');
+            }
+          },
+
+          onExit: (err, metadata) => {
+            if (err) {
+              showError(`Connection was interrupted: ${err.display_message || err.error_code || 'Unknown error'}`);
+            } else {
+              showError('Bank connection was cancelled. You can close this page and try again from the app.');
+            }
+          },
+
+          onLoad: () => {
+            console.log('Plaid Link loaded');
+          },
+        });
+
+        // Step 3: Auto-open Plaid Link
+        handler.open();
+
+      } catch (err) {
+        showError(`Initialisation failed: ${err.message}`);
+      }
+    }
+
+    // ── Start ──
+    initPlaidLink();
+  </script>
+</body>
+</html>
